@@ -1,356 +1,199 @@
-\---
+# Azure Setup Guide
 
+## Prerequisites
 
+Install Azure CLI
 
-\## Step 6 — Deploy Gold Schema to Synapse
+    Windows: winget install Microsoft.AzureCLI
+    macOS: brew install azure-cli
+    Linux: curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
 
+Install Terraform
 
+    Windows: winget install Hashicorp.Terraform
+    macOS: brew install terraform
 
-```bash
+Install Python 3.11
 
-sqlcmd \\
+    winget install Python.Python.3.11
 
-&#x20; -S spotify-synapse-ws.sql.azuresynapse.net \\
+## Step 1 Create Azure Account
 
-&#x20; -d SpotifyDedicatedPool \\
+1. Go to https://azure.microsoft.com/free
+2. Sign up with credit card — no charge during free tier
+3. You get 200 USD credit for 30 days
 
-&#x20; -U sqladminuser \\
+## Step 2 Login to Azure
 
-&#x20; -P YourSecurePassword123! \\
+    az login
 
-&#x20; -i synapse/sql/schemas/01\_gold\_schema.sql \\
+    az account list --output table
 
-&#x20; -I
+    az account set --subscription YOUR_SUBSCRIPTION_ID
 
+    az account show --output table
 
+## Step 3 Create Service Principal
 
-sqlcmd \\
+    az ad sp create-for-rbac \
+      --name sp-spotify-intelligence \
+      --role Contributor \
+      --scopes /subscriptions/YOUR_SUBSCRIPTION_ID \
+      --output json
 
-&#x20; -S spotify-synapse-ws.sql.azuresynapse.net \\
+Save the output. You will need appId, password, and tenant values.
 
-&#x20; -d SpotifyDedicatedPool \\
+## Step 4 Create Terraform Variables File
 
-&#x20; -U sqladminuser \\
+Create infrastructure/terraform/terraform.tfvars with these values.
+Do not commit this file. It is in .gitignore.
 
-&#x20; -P YourSecurePassword123! \\
+    subscription_id    = your-subscription-id
+    client_id          = appId from service principal
+    client_secret      = password from service principal
+    tenant_id          = tenant from service principal
+    sql_admin_password = YourSecurePassword123
+    location           = westus
 
-&#x20; -i synapse/sql/schemas/02\_stage\_schema.sql \\
+## Step 5 Provision Azure Infrastructure
 
-&#x20; -I
+    cd infrastructure/terraform
+    terraform init
+    terraform plan
+    terraform apply -auto-approve
 
-```
+Takes about 8 minutes. Creates:
+- Resource Group rg-spotify-intelligence
+- ADLS Gen2 with bronze silver gold containers
+- Azure Synapse workspace and Dedicated SQL Pool DW100c
+- Azure Data Factory
+- Synapse Spark Pool
 
+Outputs to note:
+    adls_account_name    = spotifydl001
+    synapse_workspace    = spotify-synapse-ws
+    synapse_sql_endpoint = spotify-synapse-ws.sql.azuresynapse.net
+    adf_name             = spotify-adf-gg14
 
+## Step 6 Deploy Gold Schema to Synapse
 
-\---
+    sqlcmd -S spotify-synapse-ws.sql.azuresynapse.net
+           -d SpotifyDedicatedPool
+           -U sqladminuser
+           -P YourSecurePassword123
+           -i synapse/sql/schemas/01_gold_schema.sql
+           -I
 
+    sqlcmd -S spotify-synapse-ws.sql.azuresynapse.net
+           -d SpotifyDedicatedPool
+           -U sqladminuser
+           -P YourSecurePassword123
+           -i synapse/sql/schemas/02_stage_schema.sql
+           -I
+## Step 7 Grant Permissions
 
+Grant Synapse access to ADLS
 
-\## Step 7 — Grant Permissions
+    SYNAPSE_PID = output of:
+    az synapse workspace show \
+      --name spotify-synapse-ws \
+      --resource-group rg-spotify-intelligence \
+      --query identity.principalId \
+      --output tsv
 
+    az role assignment create \
+      --assignee SYNAPSE_PID \
+      --role Storage Blob Data Contributor \
+      --scope /subscriptions/YOUR_SUB/resourceGroups/rg-spotify-intelligence/providers/Microsoft.Storage/storageAccounts/spotifydl001
 
+Grant ADF access to Synapse
 
-\### Synapse managed identity → ADLS
+    ADF_PID = output of:
+    az datafactory show \
+      --name spotify-adf-gg14 \
+      --resource-group rg-spotify-intelligence \
+      --query identity.principalId \
+      --output tsv
 
-```bash
+    az synapse role assignment create \
+      --workspace-name spotify-synapse-ws \
+      --role Synapse Administrator \
+      --assignee ADF_PID
 
-SYNAPSE\_PID=$(az synapse workspace show \\
+Grant your user account Synapse Administrator
 
-&#x20; --name spotify-synapse-ws \\
+    YOUR_OID = output of:
+    az ad signed-in-user show --query id --output tsv
 
-&#x20; --resource-group rg-spotify-intelligence \\
+    az synapse role assignment create \
+      --workspace-name spotify-synapse-ws \
+      --role Synapse Administrator \
+      --assignee YOUR_OID
 
-&#x20; --query identity.principalId \\
+## Step 8 Upload Bronze Data to ADLS
 
-&#x20; --output tsv)
+    python data-generator/generate_synthetic_data.py
 
+    python scripts/upload_to_adls.py
 
+## Step 9 Set Up ADF Pipeline
 
-az role assignment create \\
+Open ADF Studio at https://adf.azure.com
 
-&#x20; --assignee $SYNAPSE\_PID \\
+Create Linked Services
+1. ADLS Gen2 using Account Key pointing to spotifydl001
+2. Synapse SQL using SQL auth pointing to spotify-synapse-ws.sql.azuresynapse.net
+3. Synapse Compute using Service Principal auth for Spark notebooks
 
-&#x20; --role "Storage Blob Data Contributor" \\
+Create Pipeline pl_bronze_to_gold with these activities
+1. Notebook activity running nb_bronze_to_silver on SpotifyPool
+2. Five Copy activities moving Silver Parquet to Stage tables
+3. Script activity running 04_stage_to_gold.sql
 
-&#x20; --scope "/subscriptions/YOUR\_SUB\_ID/resourceGroups/rg-spotify-intelligence/providers/Microsoft.Storage/storageAccounts/spotifydl001"
+Schedule
+- Daily trigger at 06:00 UTC
+- Retry 2 attempts with 5 minute delay
+## Cost Management
 
-```
-
-
-
-\### ADF managed identity → Synapse
-
-```bash
-
-ADF\_PID=$(az datafactory show \\
-
-&#x20; --name spotify-adf-gg14 \\
-
-&#x20; --resource-group rg-spotify-intelligence \\
-
-&#x20; --query identity.principalId \\
-
-&#x20; --output tsv)
-
-
-
-az synapse role assignment create \\
-
-&#x20; --workspace-name spotify-synapse-ws \\
-
-&#x20; --role "Synapse Administrator" \\
-
-&#x20; --assignee $ADF\_PID
-
-```
-
-
-
-\### Your user → Synapse Administrator
-
-```bash
-
-YOUR\_OID=$(az ad signed-in-user show --query id --output tsv)
-
-
-
-az synapse role assignment create \\
-
-&#x20; --workspace-name spotify-synapse-ws \\
-
-&#x20; --role "Synapse Administrator" \\
-
-&#x20; --assignee $YOUR\_OID
-
-```
-
-
-
-\---
-
-
-
-\## Step 8 — Upload Bronze Data to ADLS
-
-
-
-```bash
-
-\# Generate synthetic data first
-
-python data-generator/generate\_synthetic\_data.py
-
-
-
-\# Upload to ADLS Bronze layer
-
-python scripts/upload\_to\_adls.py
-
-```
-
-
-
-\---
-
-
-
-\## Step 9 — Set Up ADF Pipeline
-
-
-
-In ADF Studio (https://adf.azure.com):
-
-
-
-\### Create Linked Services
-
-1\. \*\*ADLS Gen2\*\* — Account Key auth → `spotifydl001`
-
-2\. \*\*Synapse SQL\*\* — SQL auth → `spotify-synapse-ws.sql.azuresynapse.net`
-
-3\. \*\*Synapse Compute\*\* — Service Principal auth → for Spark notebooks
-
-
-
-\### Create Pipeline `pl\_bronze\_to\_gold`
-
-1\. \*\*Notebook activity\*\* → `nb\_bronze\_to\_silver` on `SpotifyPool`
-
-2\. \*\*Copy activities\*\* (5×) → Silver Parquet → Stage tables
-
-3\. \*\*Script activity\*\* → `04\_stage\_to\_gold.sql`
-
-
-
-\### Schedule
-
-\- Trigger: Daily at 06:00 UTC
-
-\- Retry: 2 attempts, 5 min delay
-
-
-
-\---
-
-
-
-\## Step 10 — Add Azure OpenAI (Optional)
-
-
-
-```bash
-
-\# Deploy Azure OpenAI resource
-
-az cognitiveservices account create \\
-
-&#x20; --name oai-spotify \\
-
-&#x20; --resource-group rg-spotify-intelligence \\
-
-&#x20; --kind OpenAI \\
-
-&#x20; --sku S0 \\
-
-&#x20; --location eastus
-
-
-
-\# Deploy GPT-4o model
-
-az cognitiveservices account deployment create \\
-
-&#x20; --name oai-spotify \\
-
-&#x20; --resource-group rg-spotify-intelligence \\
-
-&#x20; --deployment-name gpt-4o \\
-
-&#x20; --model-name gpt-4o \\
-
-&#x20; --model-version "2024-05-13" \\
-
-&#x20; --model-format OpenAI \\
-
-&#x20; --sku-capacity 10 \\
-
-&#x20; --sku-name Standard
-
-```
-
-
-
-Update `.env`:
-
-AZURE\_OPENAI\_ENDPOINT=https://oai-spotify.openai.azure.com/
-
-AZURE\_OPENAI\_API\_KEY=your-key-here
-
-AZURE\_OPENAI\_DEPLOYMENT=gpt-4o
-
-\---
-
-
-
-\## Cost Management
-
-
-
-| Service | Config | Est. Cost |
-
+| Service       | Config                | Estimated Cost  |
 |---|---|---|
+| Synapse DW100c | Pause when not in use | 5 USD per day active |
+| ADLS Gen2     | 50GB data             | 1 USD per month |
+| ADF           | 30 pipeline runs      | 0.50 USD per month |
+| Spark Pool    | Auto-pause 15 min     | Pay per run |
 
-| Synapse DW100c | Pause when not in use | \~$5/day active |
+Always pause Synapse pool when not testing
 
-| ADLS Gen2 | \~50GB data | \~$1/month |
+    az synapse sql pool pause \
+      --name SpotifyDedicatedPool \
+      --workspace-name spotify-synapse-ws \
+      --resource-group rg-spotify-intelligence
 
-| ADF | \~30 pipeline runs | \~$0.50/month |
+Resume when needed
 
-| Spark Pool | Auto-pause 15 min | Pay per run |
+    az synapse sql pool resume \
+      --name SpotifyDedicatedPool \
+      --workspace-name spotify-synapse-ws \
+      --resource-group rg-spotify-intelligence
 
-| Azure OpenAI | \~100 calls/day | \~$3-10/month |
+## Troubleshooting
 
+Synapse region not available
+    Try regions in this order: westus, uksouth, northeurope, canadacentral
 
+ADF notebook activity stuck in queued state
+    Check Spark pool vcore quota — max 12 for free tier
+    Cancel stuck sessions in Synapse Studio Monitor tab
+    Reduce executor count in notebook activity settings
 
-\*\*Always pause Synapse pool when not testing:\*\*
+COPY INTO type mismatch error
+    Ensure Parquet files use string not timestamp for date columns
+    Use stage tables as intermediary before Gold load
 
-```bash
+Service principal missing permissions
+    az role assignment create \
+      --assignee YOUR_SP_CLIENT_ID \
+      --role Owner \
+      --scope /subscriptions/YOUR_SUBSCRIPTION_ID
 
-az synapse sql pool pause \\
-
-&#x20; --name SpotifyDedicatedPool \\
-
-&#x20; --workspace-name spotify-synapse-ws \\
-
-&#x20; --resource-group rg-spotify-intelligence
-
-```
-
-
-
-\*\*Resume when needed:\*\*
-
-```bash
-
-az synapse sql pool resume \\
-
-&#x20; --name SpotifyDedicatedPool \\
-
-&#x20; --workspace-name spotify-synapse-ws \\
-
-&#x20; --resource-group rg-spotify-intelligence
-
-```
-
-
-
-\---
-
-
-
-\## Troubleshooting
-
-
-
-\### Synapse region not available
-
-Try these regions in order: `westus`, `uksouth`, `northeurope`, `canadacentral`
-
-
-
-\### ADF notebook activity queued forever
-
-\- Check Spark pool vcore quota (max 12 for free tier)
-
-\- Cancel stuck sessions in Synapse Studio → Monitor → Apache Spark applications
-
-\- Reduce executor count in notebook activity settings
-
-
-
-\### COPY INTO type mismatch
-
-\- Ensure Parquet files use `string` not `timestamp` for date columns
-
-\- Use stage tables as intermediary before Gold load
-
-
-
-\### Service principal permissions
-
-```bash
-
-\# Grant Owner role if Contributor isn't enough
-
-az role assignment create \\
-
-&#x20; --assignee "YOUR\_SP\_CLIENT\_ID" \\
-
-&#x20; --role "Owner" \\
-
-&#x20; --scope "/subscriptions/YOUR\_SUBSCRIPTION\_ID"
-
-```
-
-
-
+      
