@@ -1,0 +1,50 @@
+# Environment
+venv/
+.env
+*.env
+
+# Data (too large for GitHub)
+data/bronze/
+data/silver/
+data/silver_local/
+data/gold/
+
+# ML models (large binary files)
+ml/models/*.pkl
+ml/models/*.npy
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+genai/__pycache__/
+# Terraform secrets
+infrastructure/storage/.terraform/
+infrastructure/storage/.terraform.lock.hcl
+infrastructure/storage/terraform.tfstate
+infrastructure/storage/terraform.tfstate.backup
+infrastructure/storage/*.tfvars
+infrastructure/synapse/.terraform/
+infrastructure/synapse/.terraform.lock.hcl
+infrastructure/synapse/terraform.tfstate
+infrastructure/synapse/terraform.tfstate.backup
+infrastructure/synapse/*.tfvars
+infrastructure/terraform/.terraform.lock.hcl
+infrastructure/terraform/*.tfvars
+infrastructure/terraform/.terraform/
+infrastructure/terraform/*.tfstate
+infrastructure/terraform/*.tfstate.backup
+infrastructure/terraform/test.txt
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
